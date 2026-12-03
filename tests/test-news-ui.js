@@ -35,7 +35,7 @@ function setup(snapshot = edition, articleResponse = {
       paragraphs: ['First extracted BBC paragraph.', 'Second extracted BBC paragraph.']
     }
   }
-}) {
+}, refreshResponses = []) {
   const dom = new JSDOM(html, {
     url: 'https://three-smiles.herbyprojects.com/news/',
     runScripts: 'outside-only'
@@ -46,6 +46,7 @@ function setup(snapshot = edition, articleResponse = {
     this.dispatchEvent(new dom.window.Event('close'));
   };
   const requests = [];
+  let snapshotRequest = 0;
   dom.window.fetch = async (url, options) => {
     requests.push({ url, options });
     if (url === '/api/news/article') {
@@ -54,7 +55,11 @@ function setup(snapshot = edition, articleResponse = {
         headers: { 'content-type': 'application/json' }
       });
     }
-    return new Response(JSON.stringify(snapshot), { headers: { 'content-type': 'application/json' } });
+    const response = snapshotRequest === 0 ? snapshot : refreshResponses[snapshotRequest - 1];
+    snapshotRequest += 1;
+    if (response instanceof Error) throw response;
+    if (response instanceof Response || (response && typeof response.then === 'function')) return response;
+    return new Response(JSON.stringify(response), { headers: { 'content-type': 'application/json' } });
   };
   dom.window.eval(script);
   return { dom, requests };
@@ -110,6 +115,77 @@ test('active private UI loads the canonical edition and opens all Editorial long
   assert.ok(document.querySelector('#reader-copy').textContent.length > 900);
   assert.match(document.querySelector('#reader-disclosure').textContent, /never fabricates/i);
   assert.equal(document.querySelector('#reader-source').getAttribute('target'), '_blank');
+});
+
+test('Refresh stories replaces a new edition without reloading, preserves Sports filters and prevents overlapping requests', async () => {
+  const refreshed = structuredClone(edition);
+  refreshed.generatedAt = new Date(new Date(edition.generatedAt).valueOf() + 60_000).toISOString();
+  const saracensStory = refreshed.stories.find(story => story.category === 'Sports' && (
+    story.focus === 'Saracens' || story.labels?.includes('Saracens') || story.source === 'Saracens'
+  ));
+  assert.ok(saracensStory, 'fixture includes a Saracens story');
+  saracensStory.title = 'Fresh Saracens story from the new edition';
+  let releaseRefresh;
+  const pendingRefresh = new Promise(resolve => { releaseRefresh = () => resolve(new Response(JSON.stringify(refreshed))); });
+  const { dom, requests } = setup(edition, undefined, [pendingRefresh]);
+  await tick();
+  const document = dom.window.document;
+
+  document.querySelector('[data-filter="Sports"]').click();
+  document.querySelector('[data-sports-filter="Saracens"]').click();
+  const refresh = document.querySelector('#refresh-stories');
+  refresh.click();
+  refresh.click();
+
+  assert.equal(requests.length, 2, 'a second click cannot overlap the active refresh');
+  assert.equal(refresh.disabled, true);
+  assert.match(document.querySelector('#refresh-status').textContent, /checking for the latest edition/i);
+  assert.match(requests[1].url, /^https:\/\/herby9000\.github\.io\/herbyprojects\/news\/data\/news\.json\?_refresh=\d+$/);
+  assert.equal(requests[1].options.cache, 'no-store');
+
+  releaseRefresh();
+  await tick();
+  await tick();
+  assert.equal(refresh.disabled, false);
+  assert.match(document.querySelector('#refresh-status').textContent, /new edition loaded/i);
+  assert.equal(document.querySelector('[data-filter="Sports"]').getAttribute('aria-pressed'), 'true');
+  assert.equal(document.querySelector('[data-sports-filter="Saracens"]').getAttribute('aria-pressed'), 'true');
+  assert.match(document.querySelector('#story-sections').textContent, /Fresh Saracens story/);
+});
+
+test('Refresh stories reports an unchanged edition as already current', async () => {
+  const { dom } = setup(edition, undefined, [structuredClone(edition)]);
+  await tick();
+  const document = dom.window.document;
+  const originalTitles = [...document.querySelectorAll('#top-rail h3')].map(node => node.textContent);
+
+  document.querySelector('#refresh-stories').click();
+  await tick();
+  assert.match(document.querySelector('#refresh-status').textContent, /already current/i);
+  assert.deepEqual([...document.querySelectorAll('#top-rail h3')].map(node => node.textContent), originalTitles);
+});
+
+test('Refresh stories reports network and validation failures while retaining the last good edition and active category', async () => {
+  const invalid = structuredClone(edition);
+  invalid.topStoryIds.pop();
+  const { dom } = setup(edition, undefined, [new Error('offline'), invalid]);
+  await tick();
+  const document = dom.window.document;
+  document.querySelector('[data-filter="Politics"]').click();
+  const originalTitles = [...document.querySelectorAll('#story-sections h3')].map(node => node.textContent);
+
+  document.querySelector('#refresh-stories').click();
+  await tick();
+  assert.match(document.querySelector('#refresh-status').textContent, /could not refresh/i);
+  assert.equal(document.querySelector('[data-filter="Politics"]').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual([...document.querySelectorAll('#story-sections h3')].map(node => node.textContent), originalTitles);
+  assert.equal(document.querySelectorAll('#top-rail .story-card').length, 7, 'last good Top 7 remains available');
+
+  document.querySelector('#refresh-stories').click();
+  await tick();
+  assert.match(document.querySelector('#refresh-status').textContent, /could not refresh/i);
+  assert.deepEqual([...document.querySelectorAll('#story-sections h3')].map(node => node.textContent), originalTitles,
+    'invalid replacement data does not alter the visible edition');
 });
 
 test('BBC Top Stories is the final Today-only content section and preserves every safe headline in order', async () => {

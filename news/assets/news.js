@@ -11,7 +11,10 @@
   const bbcSection = $('#bbc-top-stories');
   const bbcHeadlines = $('#bbc-headlines');
   const reader = $('#reader');
+  const refreshButton = $('#refresh-stories');
+  const refreshStatus = $('#refresh-status');
   let readerRequestVersion = 0;
+  let refreshInFlight = false;
   const formatter = new Intl.DateTimeFormat(undefined, {
     year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
   });
@@ -356,23 +359,75 @@
 
   globalThis.DailySevenSports = Object.freeze({ matchesSportsFilter });
 
+  function validateEdition(data) {
+    if (data?.schemaVersion !== 2 || !Array.isArray(data.stories) || !Array.isArray(data.topStoryIds)
+      || data.topStoryIds.length !== 7 || new Set(data.topStoryIds).size !== 7
+      || Number.isNaN(new Date(data.generatedAt).valueOf())) throw new Error('Invalid edition');
+    const byId = new Map(data.stories.map(story => [story.id, story]));
+    const top = data.topStoryIds.map(id => byId.get(id));
+    if (top.some(story => !story || story.category === 'Sports' || !safeImageUrl(story.imageUrl) || !verifiedImageSize(story))) {
+      throw new Error('Incomplete Top 7');
+    }
+    return top;
+  }
+  function editionSignature(data) {
+    return JSON.stringify([
+      data.generatedAt,
+      data.topStoryIds,
+      data.stories.map(story => [story.id, story.title, story.url, story.published]),
+    ]);
+  }
+  function renderEdition(data, top) {
+    state.data = data;
+    renderTop(top);
+    applyFilter(state.filter);
+    $('#refresh-time').textContent = `Updated ${safeDate(data.generatedAt)}`;
+    $('#dateline').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }).format(new Date(data.generatedAt));
+  }
+  async function fetchEdition(cacheBust = false) {
+    const url = new URL(editionUrl);
+    if (cacheBust) url.searchParams.set('_refresh', String(Date.now()));
+    const response = await fetch(url.href, { cache: 'no-store', headers: { Accept: 'application/json' } });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const data = await response.json();
+    return { data, top: validateEdition(data) };
+  }
+  async function refreshStories() {
+    if (refreshInFlight) return;
+    refreshInFlight = true;
+    refreshButton.disabled = true;
+    refreshButton.textContent = 'Refreshing…';
+    refreshStatus.textContent = 'Checking for the latest edition…';
+    refreshStatus.setAttribute('aria-busy', 'true');
+    try {
+      const previousSignature = state.data ? editionSignature(state.data) : null;
+      const { data, top } = await fetchEdition(true);
+      if (previousSignature === editionSignature(data)) {
+        refreshStatus.textContent = 'Stories are already current.';
+      } else {
+        renderEdition(data, top);
+        refreshStatus.textContent = 'New edition loaded.';
+      }
+    } catch (_) {
+      refreshStatus.textContent = 'Could not refresh stories. The last good edition is still showing.';
+    } finally {
+      refreshInFlight = false;
+      refreshButton.disabled = false;
+      refreshButton.textContent = 'Refresh stories';
+      refreshStatus.setAttribute('aria-busy', 'false');
+    }
+  }
+  refreshButton.addEventListener('click', refreshStories);
+
   async function load() {
     try {
-      const response = await fetch(editionUrl, { cache: 'no-store', headers: { Accept: 'application/json' } });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      const data = await response.json();
-      if (data.schemaVersion !== 2 || !Array.isArray(data.stories) || !Array.isArray(data.topStoryIds) || data.topStoryIds.length !== 7) throw new Error('Invalid edition');
-      state.data = data;
-      const byId = new Map(data.stories.map(story => [story.id, story]));
-      const top = data.topStoryIds.map(id => byId.get(id)).filter(Boolean);
-      if (top.length !== 7 || top.some(story => story.category === 'Sports' || !safeImageUrl(story.imageUrl) || !verifiedImageSize(story))) throw new Error('Incomplete Top 7');
-      renderTop(top); applyFilter('All');
-      $('#refresh-time').textContent = `Updated ${safeDate(data.generatedAt)}`;
-      $('#dateline').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }).format(new Date(data.generatedAt));
-    } catch (error) {
+      const { data, top } = await fetchEdition();
+      renderEdition(data, top);
+    } catch (_) {
       rail.replaceChildren(el('p', 'empty-state', 'Today’s live edition could not load. The checked-in Top 7 remains below.'));
       rail.setAttribute('aria-busy', 'false');
       document.querySelector('.no-script').style.display = 'block';
+      $('#refresh-time').textContent = 'Latest edition unavailable';
     }
   }
   load();
