@@ -47,6 +47,10 @@ function setup(snapshot = edition, articleResponse = {
   };
   const requests = [];
   let snapshotRequest = 0;
+  let refreshRequest = 0;
+  let nextEdition = snapshot;
+  let activePlan = null;
+  dom.window.setTimeout = callback => globalThis.setTimeout(callback, 0);
   dom.window.fetch = async (url, options) => {
     requests.push({ url, options });
     if (url === '/api/news/article') {
@@ -55,7 +59,20 @@ function setup(snapshot = edition, articleResponse = {
         headers: { 'content-type': 'application/json' }
       });
     }
-    const response = snapshotRequest === 0 ? snapshot : refreshResponses[snapshotRequest - 1];
+    if (url === '/api/news/refresh') {
+      let plan = refreshResponses[refreshRequest++];
+      if (plan && typeof plan.then === 'function') plan = await plan;
+      if (plan instanceof Error) throw plan;
+      activePlan = plan?.edition ? plan : { edition: plan };
+      if (activePlan.edition) nextEdition = activePlan.edition;
+      const start = activePlan.start || { state: 'completed', changed: true, jobId: `job-${refreshRequest}` };
+      return new Response(JSON.stringify(start), { status: 202, headers: { 'content-type': 'application/json' } });
+    }
+    if (url === '/api/news/refresh/status') {
+      const status = activePlan?.statuses?.shift() || { state: 'completed', changed: true };
+      return new Response(JSON.stringify(status), { headers: { 'content-type': 'application/json' } });
+    }
+    const response = snapshotRequest === 0 ? snapshot : nextEdition;
     snapshotRequest += 1;
     if (response instanceof Error) throw response;
     if (response instanceof Response || (response && typeof response.then === 'function')) return response;
@@ -97,7 +114,7 @@ test('active private UI loads the canonical edition and opens all Editorial long
   await tick();
   const document = dom.window.document;
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, 'https://herby9000.github.io/herbyprojects/news/data/news.json');
+  assert.equal(requests[0].url, '/api/news/edition');
   assert.equal(document.querySelectorAll('#top-rail .story-card').length, 7);
 
   const editorialTab = document.querySelector('[data-filter="Editorial"]');
@@ -126,7 +143,13 @@ test('Refresh stories replaces a new edition without reloading, preserves Sports
   assert.ok(saracensStory, 'fixture includes a Saracens story');
   saracensStory.title = 'Fresh Saracens story from the new edition';
   let releaseRefresh;
-  const pendingRefresh = new Promise(resolve => { releaseRefresh = () => resolve(new Response(JSON.stringify(refreshed))); });
+  const pendingRefresh = new Promise(resolve => {
+    releaseRefresh = () => resolve({
+      edition: refreshed,
+      start: { state: 'running', jobId: 'job-1' },
+      statuses: [{ state: 'completed', changed: true, jobId: 'job-1' }]
+    });
+  });
   const { dom, requests } = setup(edition, undefined, [pendingRefresh]);
   await tick();
   const document = dom.window.document;
@@ -139,9 +162,10 @@ test('Refresh stories replaces a new edition without reloading, preserves Sports
 
   assert.equal(requests.length, 2, 'a second click cannot overlap the active refresh');
   assert.equal(refresh.disabled, true);
-  assert.match(document.querySelector('#refresh-status').textContent, /checking for the latest edition/i);
-  assert.match(requests[1].url, /^https:\/\/herby9000\.github\.io\/herbyprojects\/news\/data\/news\.json\?_refresh=\d+$/);
-  assert.equal(requests[1].options.cache, 'no-store');
+  assert.match(document.querySelector('#refresh-status').textContent, /building a fresh edition/i);
+  assert.equal(requests[1].url, '/api/news/refresh');
+  assert.equal(requests[1].options.method, 'POST');
+  assert.equal(requests[1].options.headers['x-daily-seven-action'], 'refresh');
 
   releaseRefresh();
   await tick();

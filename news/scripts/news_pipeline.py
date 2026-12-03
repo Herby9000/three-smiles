@@ -11,6 +11,7 @@ import re
 import socket
 import struct
 import sys
+import os
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -859,6 +860,12 @@ def valid_fallback_editorials(previous: dict) -> list[dict]:
     return result
 
 
+def select_bbc_top_stories(stories: list[dict]) -> list[dict]:
+    """Preserve the BBC's general-feed order as a separate Today desk."""
+    return [{"title": story["title"], "description": story["summary"], "url": story["url"]}
+            for story in stories if story.get("source") == "BBC News"]
+
+
 def fetch(source: Source, timeout: int = 15) -> bytes:
     request = urllib.request.Request(source.url, headers={"User-Agent": "HerbyProjectsNews/1.0 (+https://herbyprojects.com/news/)"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -894,7 +901,24 @@ def embed_snapshot(fragment: str) -> None:
     index_path.write_text(f"{before}{start}\n{fragment}{end}{after}", encoding="utf-8")
 
 
-def build(allow_fallback: bool = False) -> dict:
+def ensure_live_top(top: list[dict], live_ids: set[str]) -> None:
+    """Reject a nominal refresh assembled entirely from a previous edition."""
+    if not any(story.get("id") in live_ids for story in top):
+        raise ValueError("refusing fallback-only stale edition")
+
+
+def _write_json_atomic(output_path: Path, output: dict) -> None:
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(f".{output_path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def build(allow_fallback: bool = False, *, output_path: Path = DATA_PATH,
+          previous_path: Path | None = None, write_html: bool = True) -> dict:
     now = datetime.now(timezone.utc)
     all_stories, statuses = [], []
     for source in SOURCES:
@@ -907,23 +931,27 @@ def build(allow_fallback: bool = False) -> dict:
         except Exception as exc:  # one broken publisher must not stop refresh
             statuses.append({"source": source.name, "ok": False, "error": sanitize(str(exc))[:180]})
     ranked_all = rank(dedupe(all_stories), now)
+    bbc_top_stories = select_bbc_top_stories(all_stories)
     editorial_ranked = [story for story in ranked_all if story.get("sourceType") == "editorial"]
     ranked = [story for story in ranked_all if story.get("sourceType") != "editorial"]
     editorials, editorial_status = enrich_editorials(editorial_ranked)
-    previous = json.loads(DATA_PATH.read_text(encoding="utf-8")) if allow_fallback and DATA_PATH.exists() else None
+    fallback_path = previous_path or output_path
+    previous = json.loads(fallback_path.read_text(encoding="utf-8")) if allow_fallback and fallback_path.exists() else None
     if len({story.get("publisher") for story in editorials}) < 3 and previous:
         editorials = rank(dedupe(editorials + valid_fallback_editorials(previous)), now)
     qualified = enrich_verified(ranked)
+    live_ids = {story["id"] for story in qualified}
     try:
         top = select_top(qualified)
     except ValueError:
-        if not allow_fallback or not DATA_PATH.exists():
+        if not allow_fallback or not fallback_path.exists():
             raise
-        previous = previous or json.loads(DATA_PATH.read_text(encoding="utf-8"))
+        previous = previous or json.loads(fallback_path.read_text(encoding="utf-8"))
         fallback = valid_fallback_stories(previous)
         ranked = rank(dedupe(ranked + fallback), now)
         qualified = enrich_verified(ranked)
         top = select_top(qualified)
+        ensure_live_top(top, live_ids)
     section_story_ids = {}
     selected_sections = []
     for category in ("Politics", "Tech", "Economics", "Sports"):
@@ -943,24 +971,29 @@ def build(allow_fallback: bool = False) -> dict:
         "schemaVersion": 2, "generatedAt": now.isoformat().replace("+00:00", "Z"),
         "topStoryIds": [story["id"] for story in top], "sectionStoryIds": section_story_ids,
         "stories": ordered, "sourceStatus": statuses, "editorialStatus": editorial_status,
+        "bbcTopStories": bbc_top_stories,
         "policies": {"topPublisherCap": 2, "sectionPublisherCap": 2,
                      "shortWordThreshold": 180, "editorialMinWords": EDITORIAL_MIN_WORDS,
                      "readingWordsPerMinute": 220},
     }
-    DATA_PATH.parent.mkdir(parents=True, exist_ok=True)
-    DATA_PATH.write_text(json.dumps(output, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    fragment = render_snapshot(top)
-    SNAPSHOT_PATH.write_text(fragment, encoding="utf-8")
-    embed_snapshot(fragment)
+    _write_json_atomic(output_path, output)
+    if write_html:
+        fragment = render_snapshot(top)
+        SNAPSHOT_PATH.write_text(fragment, encoding="utf-8")
+        embed_snapshot(fragment)
     return output
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--allow-fallback", action="store_true", help="Reuse checked-in stories only if live feeds provide fewer than seven")
     parser.add_argument("--status", action="store_true", help="Print non-secret source refresh status")
-    args = parser.parse_args()
-    output = build(args.allow_fallback)
+    parser.add_argument("--output-json", type=Path, default=DATA_PATH, help="Write the edition to this JSON path")
+    parser.add_argument("--previous-edition", type=Path, help="Read fallback stories from this edition")
+    parser.add_argument("--no-html-output", action="store_true", help="Do not update tracked snapshot HTML")
+    args = parser.parse_args(argv)
+    output = build(args.allow_fallback, output_path=args.output_json,
+                   previous_path=args.previous_edition, write_html=not args.no_html_output)
     if args.status:
         for status in output["sourceStatus"]:
             print(f"{'OK' if status['ok'] else 'FAIL'} {status['source']}: {status.get('items', status.get('error'))}")

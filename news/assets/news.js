@@ -1,6 +1,6 @@
 (() => {
   'use strict';
-  const editionUrl = 'https://herby9000.github.io/herbyprojects/news/data/news.json';
+  const editionUrl = '/api/news/edition';
   const state = { data: null, filter: 'All', sportsFilter: 'All' };
   const sportsFilterNames = ['All', 'Rugby', 'Saracens', 'Blue Jays', 'Leafs'];
   const $ = selector => document.querySelector(selector);
@@ -15,6 +15,7 @@
   const refreshStatus = $('#refresh-status');
   let readerRequestVersion = 0;
   let refreshInFlight = false;
+  let initialLoadComplete = false;
   const formatter = new Intl.DateTimeFormat(undefined, {
     year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short',
   });
@@ -384,25 +385,40 @@
     $('#refresh-time').textContent = `Updated ${safeDate(data.generatedAt)}`;
     $('#dateline').textContent = new Intl.DateTimeFormat(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' }).format(new Date(data.generatedAt));
   }
-  async function fetchEdition(cacheBust = false) {
-    const url = new URL(editionUrl);
-    if (cacheBust) url.searchParams.set('_refresh', String(Date.now()));
-    const response = await fetch(url.href, { cache: 'no-store', headers: { Accept: 'application/json' } });
+  async function fetchEdition() {
+    const response = await fetch(editionUrl, {
+      cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     return { data, top: validateEdition(data) };
   }
   async function refreshStories() {
-    if (refreshInFlight) return;
+    if (refreshInFlight || !initialLoadComplete) return;
     refreshInFlight = true;
     refreshButton.disabled = true;
     refreshButton.textContent = 'Refreshing…';
-    refreshStatus.textContent = 'Checking for the latest edition…';
+    refreshStatus.textContent = 'Building a fresh edition from publisher feeds…';
     refreshStatus.setAttribute('aria-busy', 'true');
     try {
       const previousSignature = state.data ? editionSignature(state.data) : null;
-      const { data, top } = await fetchEdition(true);
-      if (previousSignature === editionSignature(data)) {
+      const start = await fetch('/api/news/refresh', {
+        method: 'POST', credentials: 'same-origin', headers: { 'x-daily-seven-action': 'refresh' }
+      });
+      if (!start.ok) throw new Error(`HTTP ${start.status}`);
+      let status = await start.json();
+      const deadline = Date.now() + 4 * 60 * 1000;
+      while (status.state === 'running' && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 750));
+        const response = await fetch('/api/news/refresh/status', {
+          cache: 'no-store', credentials: 'same-origin', headers: { Accept: 'application/json' }
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        status = await response.json();
+      }
+      if (status.state !== 'completed') throw new Error('refresh failed');
+      const { data, top } = await fetchEdition();
+      if (!status.changed || previousSignature === editionSignature(data)) {
         refreshStatus.textContent = 'Stories are already current.';
       } else {
         renderEdition(data, top);
@@ -428,6 +444,9 @@
       rail.setAttribute('aria-busy', 'false');
       document.querySelector('.no-script').style.display = 'block';
       $('#refresh-time').textContent = 'Latest edition unavailable';
+    } finally {
+      initialLoadComplete = true;
+      refreshButton.disabled = false;
     }
   }
   load();

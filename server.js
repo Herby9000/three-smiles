@@ -5,6 +5,7 @@ const http = require('http');
 const fs = require('fs/promises');
 const path = require('path');
 const crypto = require('crypto');
+const { spawn } = require('child_process');
 const { createArticleService, NewsArticleError } = require('./news/article-service');
 
 const DEFAULT_PORT = Number(process.env.PORT || 8787);
@@ -26,6 +27,10 @@ const CANADIAN_TECH_CHALLENGE_FILES = new Map([
   ['assets/icon-512.png', 'assets/icon-512.png']
 ]);
 const MAX_BODY = 64 * 1024;
+const NEWS_PUBLIC_EDITION_URL = 'https://herby9000.github.io/herbyprojects/news/data/news.json';
+const NEWS_REFRESH_HEADER = 'x-daily-seven-action';
+const NEWS_REFRESH_TIMEOUT_MS = 4 * 60 * 1000;
+const NEWS_REFRESH_OUTPUT_LIMIT = 64 * 1024;
 const SESSION_COOKIE = 'three_smiles_session';
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const OAUTH_STATE_TTL_MS = 10 * 60 * 1000;
@@ -289,6 +294,100 @@ async function writeStore(dataDir, dataFile, store) {
   await fs.rename(tmp, dataFile);
 }
 
+function validateNewsEdition(edition, options = {}) {
+  if (!edition || edition.schemaVersion !== 2 || !Array.isArray(edition.stories) ||
+      !Array.isArray(edition.topStoryIds) || edition.topStoryIds.length !== 7 ||
+      new Set(edition.topStoryIds).size !== 7 || !Number.isFinite(Date.parse(edition.generatedAt))) {
+    throw new Error('invalid news edition');
+  }
+  const byId = new Map(edition.stories.map(story => [story?.id, story]));
+  for (const id of edition.topStoryIds) {
+    const story = byId.get(id);
+    let image;
+    try { image = new URL(story?.imageUrl); } catch { image = null; }
+    if (!story || story.category === 'Sports' || !story.title || !story.url ||
+        image?.protocol !== 'https:' || image.username || image.password ||
+        Number(story.imageWidth) < 960 || Number(story.imageHeight) < 540) {
+      throw new Error('incomplete news edition');
+    }
+  }
+  if (options.fresh) {
+    const sports = edition.sectionStoryIds?.Sports;
+    const editorials = edition.sectionStoryIds?.Editorial;
+    const validBbc = Array.isArray(edition.bbcTopStories) && edition.bbcTopStories.length > 0 &&
+      edition.bbcTopStories.every(story => {
+        try {
+          const url = new URL(story.url);
+          return story.title && url.protocol === 'https:' && !url.username && !url.password &&
+            ['bbc.com', 'www.bbc.com', 'bbc.co.uk', 'www.bbc.co.uk'].includes(url.hostname);
+        } catch { return false; }
+      });
+    if (!Array.isArray(sports) || !sports.length || !sports.every(id => byId.has(id)) ||
+        !Array.isArray(editorials) || !editorials.length || !editorials.every(id => byId.has(id)) || !validBbc) {
+      throw new Error('incomplete fresh news desks');
+    }
+  }
+  return edition;
+}
+
+function newsEditionSignature(edition) {
+  const byId = new Map(edition.stories.map(story => [story.id, story]));
+  return JSON.stringify(edition.topStoryIds.map(id => {
+    const story = byId.get(id);
+    return [story.id, story.title, story.url, story.published];
+  }));
+}
+
+async function writeJsonAtomic(filePath, value) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const temporary = `${filePath}.${process.pid}.${crypto.randomBytes(8).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+    await fs.rename(temporary, filePath);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+function runNewsPublisher({ outputPath, previousPath, timeoutMs = NEWS_REFRESH_TIMEOUT_MS }) {
+  const script = path.join(PUBLIC_DIR, 'news', 'scripts', 'news_pipeline.py');
+  const args = [script, '--allow-fallback', '--output-json', outputPath,
+    '--previous-edition', previousPath, '--no-html-output'];
+  return new Promise((resolve, reject) => {
+    const child = spawn('python3', args, { cwd: PUBLIC_DIR, shell: false, stdio: ['ignore', 'pipe', 'pipe'] });
+    let outputBytes = 0;
+    let settled = false;
+    let timer;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error); else resolve(value);
+    };
+    const boundOutput = chunk => {
+      outputBytes += chunk.length;
+      if (outputBytes > NEWS_REFRESH_OUTPUT_LIMIT) {
+        child.kill('SIGKILL');
+        finish(new Error('publisher output limit exceeded'));
+      }
+    };
+    child.stdout.on('data', boundOutput);
+    child.stderr.on('data', boundOutput);
+    child.on('error', error => finish(error));
+    child.on('close', async code => {
+      if (code !== 0) return finish(new Error('publisher refresh failed'));
+      try {
+        finish(null, JSON.parse(await fs.readFile(outputPath, 'utf8')));
+      } catch (error) { finish(error); }
+    });
+    timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      finish(new Error('publisher refresh timed out'));
+    }, timeoutMs);
+  });
+}
+
 async function parseBody(req) {
   let body = '';
   for await (const chunk of req) {
@@ -346,14 +445,105 @@ function createServer(options = {}) {
   const oauthFetch = options.oauthFetch || globalThis.fetch;
   const oauthNow = options.oauthNow || Date.now;
   const oauthProduction = options.oauthProduction ?? process.env.NODE_ENV === 'production';
+  const newsEditionDir = path.join(dataDir, 'daily-seven');
+  const newsManualPath = path.join(newsEditionDir, 'manual.json');
+  const newsPreviousPath = path.join(newsEditionDir, 'previous.json');
+  const newsCandidatePath = path.join(newsEditionDir, 'candidate.json');
+  const newsRefreshRunner = options.newsRefreshRunner || runNewsPublisher;
+  const newsRefreshCooldownMs = options.newsRefreshCooldownMs ?? 5 * 60 * 1000;
+  const newsRefreshNow = options.newsRefreshNow || Date.now;
   const pendingOAuthStates = new Map();
   let authPromise;
   let oauthConfigPromise;
   let storeWriteQueue = Promise.resolve();
+  let newsRefreshJob = null;
+  let newsLastStartedAt = 0;
   const getAuth = () => authPromise ||= loadAuth(authFile);
   const getOAuthConfig = () => oauthConfigPromise ||= options.oauth
     ? Promise.resolve().then(() => normalizeOAuthConfig(options.oauth))
     : loadOAuthConfig(oauthConfigFile, dataDir);
+
+  async function readValidEdition(filePath) {
+    try {
+      return validateNewsEdition(JSON.parse(await fs.readFile(filePath, 'utf8')));
+    } catch {
+      return null;
+    }
+  }
+
+  async function getPublicNewsEdition() {
+    if (options.newsPublicEdition) return validateNewsEdition(options.newsPublicEdition);
+    try {
+      const response = await fetch(NEWS_PUBLIC_EDITION_URL, {
+        headers: { accept: 'application/json' }, signal: AbortSignal.timeout(10_000)
+      });
+      if (!response.ok) throw new Error('public edition unavailable');
+      return validateNewsEdition(await response.json());
+    } catch {
+      const tracked = await readValidEdition(path.join(PUBLIC_DIR, 'news', 'data', 'news.json'));
+      if (!tracked) throw new Error('no valid public edition');
+      return tracked;
+    }
+  }
+
+  async function getLatestNewsEdition() {
+    const [manual, publicEdition] = await Promise.all([
+      readValidEdition(newsManualPath), getPublicNewsEdition()
+    ]);
+    if (!manual) return publicEdition;
+    return Date.parse(manual.generatedAt) >= Date.parse(publicEdition.generatedAt) ? manual : publicEdition;
+  }
+
+  function publicRefreshStatus(extra = {}) {
+    if (!newsRefreshJob) return { state: 'idle', ...extra };
+    return {
+      jobId: newsRefreshJob.jobId,
+      state: newsRefreshJob.state,
+      ...(newsRefreshJob.state === 'completed' ? { changed: newsRefreshJob.changed } : {}),
+      ...(newsRefreshJob.state === 'failed' ? { error: 'Could not build a fresh edition.' } : {}),
+      ...extra
+    };
+  }
+
+  function startNewsRefresh() {
+    const job = { jobId: crypto.randomBytes(12).toString('base64url'), state: 'running', changed: false };
+    newsRefreshJob = job;
+    newsLastStartedAt = newsRefreshNow();
+    void (async () => {
+      try {
+        const before = await getLatestNewsEdition();
+        await writeJsonAtomic(newsPreviousPath, before);
+        await fs.rm(newsCandidatePath, { force: true });
+        const candidate = validateNewsEdition(await newsRefreshRunner({
+          outputPath: newsCandidatePath,
+          previousPath: newsPreviousPath,
+          timeoutMs: options.newsRefreshTimeoutMs || NEWS_REFRESH_TIMEOUT_MS
+        }), { fresh: true });
+        const latest = await getLatestNewsEdition();
+        if (Date.parse(candidate.generatedAt) > Date.parse(latest.generatedAt)) {
+          const stored = { ...candidate };
+          delete stored.sourceStatus;
+          delete stored.editorialStatus;
+          await writeJsonAtomic(newsManualPath, stored);
+          job.changed = newsEditionSignature(candidate) !== newsEditionSignature(before);
+        }
+        job.state = 'completed';
+      } catch {
+        job.state = 'failed';
+      } finally {
+        await fs.rm(newsCandidatePath, { force: true }).catch(() => {});
+      }
+    })();
+    return job;
+  }
+
+  function refreshRequestAllowed(req) {
+    if (req.headers[NEWS_REFRESH_HEADER] !== 'refresh') return false;
+    if (req.headers['sec-fetch-site'] && !['same-origin', 'none'].includes(req.headers['sec-fetch-site'])) return false;
+    if (!req.headers.origin) return true;
+    return new Set(['https://three-smiles.herbyprojects.com', 'https://herbyprojects.com', 'https://www.herbyprojects.com'])
+      .has(req.headers.origin);
+  }
 
   function saveEntry(entry) {
     const operation = storeWriteQueue.then(async () => {
@@ -535,7 +725,10 @@ function createServer(options = {}) {
     const auth = await getAuth();
     const session = readSession(req, auth);
     if (!session) {
-      if (req.url.startsWith('/api/')) send(res, 401, { error: 'login required' }, corsHeaders(req, allowedOrigin));
+      if (req.url.startsWith('/api/')) {
+        const headers = url?.pathname.startsWith('/api/news/') ? {} : corsHeaders(req, allowedOrigin);
+        send(res, 401, { error: 'login required' }, headers);
+      }
       else {
         const supportsReturnPath = url && (
           url.pathname === '/news' || url.pathname.startsWith('/news/') ||
@@ -553,7 +746,7 @@ function createServer(options = {}) {
     if (req.method === 'OPTIONS' && url.pathname.startsWith('/api/news/')) {
       const session = await requireSession(req, res, url);
       if (!session) return;
-      return send(res, 204, '', { ...corsHeaders(req, allowedOrigin), 'access-control-allow-methods': 'POST,OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-allow-credentials': 'true' });
+      return send(res, 405, { error: 'method not allowed' });
     }
     if (req.method === 'OPTIONS') return send(res, 204, '', { ...corsHeaders(req, allowedOrigin), 'access-control-allow-methods': 'GET,POST,OPTIONS', 'access-control-allow-headers': 'content-type', 'access-control-allow-credentials': 'true' });
     if (url.pathname === '/api/login' && req.method === 'POST') return handleLogin(req, res);
@@ -576,6 +769,29 @@ function createServer(options = {}) {
       const entry = cleanEntry(payload.entry, session);
       await saveEntry(entry);
       return send(res, 200, { ok: true, entry }, corsHeaders(req, allowedOrigin));
+    }
+
+    if (url.pathname === '/api/news/edition' && req.method === 'GET') {
+      try {
+        return send(res, 200, await getLatestNewsEdition());
+      } catch {
+        return send(res, 503, { error: 'No valid edition is available.' });
+      }
+    }
+
+    if (url.pathname === '/api/news/refresh/status' && req.method === 'GET') {
+      return send(res, 200, publicRefreshStatus());
+    }
+
+    if (url.pathname === '/api/news/refresh' && req.method === 'POST') {
+      if (!refreshRequestAllowed(req)) return send(res, 403, { error: 'request rejected' });
+      if (newsRefreshJob?.state === 'running') return send(res, 202, publicRefreshStatus({ coalesced: true }));
+      const retryAfterMs = newsRefreshCooldownMs - (newsRefreshNow() - newsLastStartedAt);
+      if (retryAfterMs > 0) {
+        return send(res, 429, { error: 'Refresh is cooling down.', retryAfterSeconds: Math.ceil(retryAfterMs / 1000) });
+      }
+      startNewsRefresh();
+      return send(res, 202, publicRefreshStatus({ coalesced: false }));
     }
 
     if (url.pathname === '/api/news/article' && req.method === 'POST') {

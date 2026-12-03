@@ -475,5 +475,31 @@ class PipelineTests(unittest.TestCase):
             self.assertGreaterEqual(int(image['width']), 960)
             self.assertGreaterEqual(int(image['height']), 540)
 
+    def test_isolated_output_does_not_modify_tracked_snapshot_or_html(self):
+        edition = {'schemaVersion': 2, 'generatedAt': '2026-08-15T12:00:00Z',
+                   'topStoryIds': [], 'sectionStoryIds': {}, 'stories': []}
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'manual.json'
+            with patch.object(pipeline, 'build', return_value=edition) as build:
+                result = pipeline.main(['--output-json', str(output), '--no-html-output'])
+            self.assertEqual(result, 0)
+            build.assert_called_once_with(False, output_path=output, previous_path=None, write_html=False)
+
+    def test_manual_fallback_must_include_a_live_top_story(self):
+        story = self.verified_story('old', 'Politics')
+        with self.assertRaisesRegex(ValueError, 'fallback-only'):
+            pipeline.ensure_live_top([story], set())
+        pipeline.ensure_live_top([story], {'old'})
+
+    def test_bbc_top_stories_preserve_general_feed_order(self):
+        stories = [
+            dict(self.verified_story('one', 'Politics', source='BBC News'), summary='First summary'),
+            dict(self.verified_story('tech', 'Tech', source='BBC Technology'), summary='Other feed'),
+            dict(self.verified_story('two', 'Politics', source='BBC News'), summary='Second summary'),
+        ]
+        selected = pipeline.select_bbc_top_stories(stories)
+        self.assertEqual([story['title'] for story in selected], ['Unique one', 'Unique two'])
+        self.assertEqual(selected[0]['description'], 'First summary')
+
 if __name__ == '__main__':
     unittest.main()
