@@ -24,6 +24,16 @@ async function login(base) {
   return response.headers.get('set-cookie').split(';')[0];
 }
 
+async function waitForRefreshState(base, cookie, expected) {
+  let status;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    status = await fetch(`${base}/api/news/refresh/status`, { headers: { cookie } }).then(response => response.json());
+    if (status.state === expected) return status;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail(`refresh remained ${status?.state || 'unknown'} instead of ${expected}`);
+}
+
 test('news landing has a public summary while private assets and article API require a session', async () => {
   const app = await startServer({ extract: async () => { throw new Error('must not run'); } });
   try {
@@ -165,15 +175,13 @@ test('authenticated refresh coalesces jobs, guards CSRF and retains the last goo
     await runnerStarted;
     assert.equal(runs, 1);
     release();
-    await new Promise(resolve => setTimeout(resolve, 20));
-    const status = await fetch(`${app.base}/api/news/refresh/status`, { headers: { cookie } }).then(response => response.json());
+    const status = await waitForRefreshState(app.base, cookie, 'completed');
     assert.equal(status.state, 'completed');
     const edition = await fetch(`${app.base}/api/news/edition`, { headers: { cookie } }).then(response => response.json());
     assert.equal(edition.generatedAt, first.generatedAt);
 
     await fetch(`${app.base}/api/news/refresh`, { method: 'POST', headers });
-    await new Promise(resolve => setTimeout(resolve, 20));
-    const failed = await fetch(`${app.base}/api/news/refresh/status`, { headers: { cookie } }).then(response => response.json());
+    const failed = await waitForRefreshState(app.base, cookie, 'failed');
     assert.equal(failed.state, 'failed');
     assert.doesNotMatch(JSON.stringify(failed), /private detail/);
     const retained = await fetch(`${app.base}/api/news/edition`, { headers: { cookie } }).then(response => response.json());
@@ -193,7 +201,7 @@ test('refresh cooldown is global and returns a bounded retry interval', async ()
     const cookie = await login(app.base);
     const headers = { cookie, 'x-daily-seven-action': 'refresh' };
     assert.equal((await fetch(`${app.base}/api/news/refresh`, { method: 'POST', headers })).status, 202);
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await waitForRefreshState(app.base, cookie, 'completed');
     const limited = await fetch(`${app.base}/api/news/refresh`, { method: 'POST', headers });
     assert.equal(limited.status, 429);
     assert.equal((await limited.json()).retryAfterSeconds, 60);
